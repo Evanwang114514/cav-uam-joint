@@ -2,21 +2,28 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import asdict, replace
+import math
 from pathlib import Path
 import shutil
 from statistics import mean
 import time
 import traceback
 
-from cav_uam_env import AIR, GROUND, PASSENGER, ROLES, MODES, Decision, JointEnv
+from cav_uam_env import PASSENGER, MODES, Decision, JointEnv
+from layered_cav_uam import (LayeredControl, LayeredEnv, add_control_args, control_from_args,
+                             load_frozen_config, load_requests)
+from candidate_policy import models as candidate_models
 import train_corridor_acac_mappo_e2 as old_acac
 import train_eval_corridor_uagmc_happo_mappo as base
 from corridor_env import validate_requests
 
 ROOT = Path(__file__).resolve().parent
-METHODS = ("UAGMC", "HAPPO", "MAPPO", "ACAC")
+LEGACY_METHODS = ("UAGMC", "HAPPO", "MAPPO", "ACAC")
+CORE_METHODS = ("HAPPO", "MAPPO", "ACAC", "ACAC_EVENT")
+METHODS = (*LEGACY_METHODS, "ACAC_EVENT")
 RATES = (1., 1.1, 1.2, 1.3, 1.4)
 SEEDS = (2101, 2102, 2103, 2104)
 FRAMES = 8
@@ -27,12 +34,19 @@ class Learner:
     def __init__(self, method, env, args, device, np, torch, gym):
         self.method, self.args, self.device = method, args, device
         self.np, self.torch, self.env = np, torch, env
+        self.n_roles = len(env.roles)
+        self.roles = env.roles
+        self.passenger_role = getattr(env, "passenger_role", PASSENGER)
         self.harl = method in ("HAPPO", "MAPPO")
-        self.acac = method == "ACAC"
+        self.acac = method in ("ACAC", "ACAC_EVENT")
+        self.event = method == "ACAC_EVENT"
         self.vn = None
         nn = torch.nn
         obs = lambda dim: gym.spaces.Box(-float("inf"), float("inf"), (dim,), dtype=np.float32)
         acts = [gym.spaces.Discrete(k) for k in env.n_actions]
+        candidates = {i: candidate_models(torch, *spec, service=self.roles[i]=="service",
+                                          road_prior=env.control.cav_prior)
+                      for i,spec in getattr(env, "candidate_layout", {}).items()}
         self.flat = lambda x: np.asarray(x, dtype=np.float32)
         if self.harl or self.acac:
             from harl.algorithms.critics.v_critic import VCritic
@@ -45,34 +59,50 @@ class Learner:
             from harl.algorithms.actors.mappo import MAPPO
 
             cls = HAPPO if method == "HAPPO" else MAPPO
-            self.actors = [cls(args, obs(d), a, device=device)
-                           for d, a in zip(env.obs_dims, acts, strict=True)]
+            self.actors = []
+            for i,(d,a) in enumerate(zip(env.obs_dims,acts,strict=True)):
+                spec = candidates.get(i)
+                # 复用 HARL 的损失与优化器协议；CAV/上层只替换动作概率头。
+                actor = cls(args,obs(spec[0] if spec else d),gym.spaces.Discrete(2) if spec else a,device=device)
+                if spec:
+                    actor.actor = spec[3](device).to(device)
+                    actor.obs_space,actor.act_space = obs(d),a
+                    actor.actor_optimizer = torch.optim.Adam(actor.actor.parameters(),lr=args["lr"],
+                                                              eps=args["opti_eps"],weight_decay=args["weight_decay"])
+                self.actors.append(actor)
             self.nets = [*[a.actor for a in self.actors], self.vc.critic]
             self.opts = [*[a.actor_optimizer for a in self.actors], self.vc.critic_optimizer]
         elif self.acac:
             Actor, Critic, self.width = old_acac.model_types(torch)
-            self.actors = [Actor(d, True) for d in env.obs_dims]
-            # 角色历史、正弦时间、注意力块继承原版；扩为三 token，动作头按本角色候选数适配。
-            for actor, n in zip(self.actors, env.n_actions, strict=True):
-                if n != 3:
+            actor_dims = [candidates[i][0] if i in candidates else d for i,d in enumerate(env.obs_dims)]
+            self.actors = [Actor(d, True) for d in actor_dims]
+            # 继承角色历史、时间编码和注意力；每个启用的角色独占一个 Critic token。
+            for i,(actor,n) in enumerate(zip(self.actors,env.n_actions,strict=True)):
+                if i in candidates:
+                    _,History,Scorer,_ = candidates[i]
+                    actor.history = History(actor.history)
+                    actor.head = Scorer(self.width)
+                    actor.is_candidate = True
+                elif n != 3:
                     actor.head[-1] = nn.Linear(64, n)
                     nn.init.xavier_uniform_(actor.head[-1].weight)
                     nn.init.zeros_(actor.head[-1].bias)
-            self.critic = Critic(env.obs_dims[0], True, True)
-            self.critic.history = nn.ModuleList(Actor(d, True).history for d in env.obs_dims)
-            self.critic.position = nn.Parameter(torch.empty(3, self.width))
+            self.critic = Critic(actor_dims[0], True, True)
+            self.critic.history = nn.ModuleList(candidates[i][1](Actor(d,True).history) if i in candidates
+                                                else Actor(d,True).history for i,d in enumerate(actor_dims))
+            self.critic.position = nn.Parameter(torch.empty(self.n_roles, self.width))
             nn.init.normal_(self.critic.position, std=.02)
-            self.critic.value = nn.Linear(3*self.width, 1)
+            self.critic.value = nn.Linear(self.n_roles*self.width, 1)
             nn.init.xavier_uniform_(self.critic.value.weight)
             nn.init.zeros_(self.critic.value.bias)
             self.nets = [*self.actors, self.critic]
             for net in self.nets:
                 net.to(device)
-            self.opts = [torch.optim.Adam(x.parameters(), lr=args["lr" if i < 3 else "critic_lr"],
+            self.opts = [torch.optim.Adam(x.parameters(), lr=args["lr" if i < self.n_roles else "critic_lr"],
                                           eps=args["opti_eps"], weight_decay=args["weight_decay"])
                          for i, x in enumerate(self.nets)]
         else:
-            # UAGMC 保持单策略选站；CAV 与飞机沿用环境的确定性规则，物理仍为三角色。
+            # UAGMC 保持单策略选站；地面两段和飞机由确定性规则控制。
             frame_space = gym.spaces.Box(-float("inf"), float("inf"), (FRAMES, env.obs_dims[0]), dtype=np.float32)
             self.extract = base.lstm_extractor()(frame_space)
             def head(n):
@@ -88,7 +118,7 @@ class Learner:
 
     def hinit(self):
         if self.acac:
-            return (self.torch.zeros((3, 64), device=self.device), self.torch.zeros((3, 64), device=self.device))
+            return tuple(self.torch.zeros((self.n_roles, 64), device=self.device) for _ in range(2))
         np = self.np
         return np.zeros((FRAMES-1, self.env.obs_dims[0]), np.float32)
 
@@ -103,6 +133,10 @@ class Learner:
         n = m.ln1(x)
         x = x + m.attn(n, n, n, need_weights=False)[0]
         return m.value(m.lnf(x + m.ff(m.ln2(x))).flatten(-2))
+
+    @staticmethod
+    def actor_logits(actor, h, x):
+        return actor.head(x,h)[0] if getattr(actor,"is_candidate",False) else actor.head(h)
 
     def decision(self, env, d, hist, record):
         x, role = self.flat(d.obs), d.role
@@ -119,7 +153,7 @@ class Learner:
             a, c = self.actors[role], self.critic.history[role]
             ah[role] = a.history.one(xx, clock, yes, ah[role:role+1])[0]
             ch[role] = c.one(xx, clock, yes, ch[role:role+1])[0]
-            st = a.head(ah[role:role+1])
+            st = self.actor_logits(a,ah[role:role+1],xx)
         elif self.harl:
             zero, one = self.pad(1)
             ac, lp, _ = self.actors[role].get_actions(x[None], zero, one, mask[None].astype("float32"))
@@ -134,7 +168,11 @@ class Learner:
         if not mask[action] or not self.np.isfinite(old):
             raise AssertionError("策略产生掩码外动作或非有限概率")
         if record is not None:
-            record.append(dict(role=role, x=x, tick=d.tick, mask=mask, a=action, lp=old))
+            row = dict(role=role,x=x,tick=d.tick,mask=mask,a=action,lp=old)
+            if self.event:
+                v = self.cvalue(hist[1][None])
+                row.update(value_raw=float(self.vn.denormalize(v).item()),value_old=float(v.item()))
+            record.append(row)
         return action
 
     def minute(self, env, hist, recording=True):
@@ -143,7 +181,7 @@ class Learner:
         global_obs = self.flat(env.global_obs())
         ah, ch = (z.detach().cpu().numpy().copy() for z in hist) if self.acac and recording else (None, None)
         event = env.offer()
-        first_p = isinstance(event, Decision) and event.role == PASSENGER and event.tick == early
+        first_p = isinstance(event, Decision) and event.role == self.passenger_role and event.tick == early
         frame = None
         if not self.acac and not self.harl:
             xx = (self.flat(event.obs) if first_p else
@@ -171,8 +209,9 @@ class Learner:
             env.submit(event.token, action)
             event = env.offer()
         nxt = hist if frame is None else frame[1:]
-        return dict(mark=event, global_obs=global_obs, value_raw=raw, value_old=old, frame=frame,
-                    early=early, first_p=first_p, events=atom, ah=ah, ch=ch), nxt
+        pieces = env.take_reward_pieces() if hasattr(env,"take_reward_pieces") else ()
+        return dict(mark=event,global_obs=global_obs,value_raw=raw,value_old=old,frame=frame,
+                    early=early,end_tick=env.e.now,reward_pieces=pieces,first_p=first_p,events=atom,ah=ah,ch=ch), nxt
 
     def tail_value(self, env, hist):
         # 不执行动作、也不改变正式历史。需要 bootstrap 时只读已经揭示的当前状态。
@@ -182,7 +221,8 @@ class Learner:
             h = hist[1].clone()
             if d is not None:
                 clock = self.t([1+d.tick*e.cfg.tick_min]).float()
-                h[0] = self.critic.history[0].one(self.t([d.obs]).float(), clock, self.t([True]), h[:1])[0]
+                i = d.role
+                h[i] = self.critic.history[i].one(self.t([d.obs]).float(),clock,self.t([True]),h[i:i+1])[0]
             y = self.cvalue(h[None])
         elif self.harl:
             y, _ = self.vc.get_values(self.flat([env.global_obs()]), *self.pad(1))
@@ -207,7 +247,7 @@ class Learner:
         np, t, args = self.np, self.torch, self.args
         factor = np.zeros(len(minutes), np.float64)
         report = {}
-        for role in (np.random.permutation(3) if self.method == "HAPPO" else range(3)):
+        for role in (np.random.permutation(self.n_roles) if self.method == "HAPPO" else range(self.n_roles)):
             actor = self.actors[role]
             records = [(i, a) for i, m in enumerate(minutes) for a in m["events"]
                        if a["role"] == role and a["mask"].sum() > 1]
@@ -231,7 +271,7 @@ class Learner:
                 if self.method == "HAPPO":
                     sample = (*sample, imp[b])
                 loss.append(float(actor.update(sample)[0].detach()))
-            report[f"{ROLES[role]}_loss"] = mean(loss)
+            report[f"{self.roles[role]}_loss"] = mean(loss)
             if self.method == "HAPPO":
                 with t.no_grad():
                     for b in np.array_split(np.arange(len(ix)), max(1, (len(ix)+1023)//1024)):
@@ -272,7 +312,7 @@ class Learner:
         t, np, args = self.torch, self.np, self.args
         report = {}
         for role, actor in enumerate(self.actors):
-            goals = [m["adv"] for b in blocks for m in b for a in m["events"]
+            goals = [a["goal"] for b in blocks for m in b for a in m["events"]
                      if a["role"] == role and a["mask"].sum() > 1]
             if not goals:
                 continue
@@ -287,7 +327,9 @@ class Learner:
                     return None
                 ii, jj, examples = zip(*labels)
                 mask = self.t(np.stack([a["mask"] for a in examples]))
-                dist = t.distributions.Categorical(logits=actor.head(x[list(ii),list(jj)]).masked_fill(~mask, -t.inf))
+                obs = self.t(np.stack([a["x"] for a in examples]))
+                logits = self.actor_logits(actor,x[list(ii),list(jj)],obs)
+                dist = t.distributions.Categorical(logits=logits.masked_fill(~mask,-t.inf))
                 lp = dist.log_prob(self.t([a["a"] for a in examples]))
                 old = self.t([a["lp"] for a in examples])
                 g = self.t([(a["goal"]-mu)/sd for a in examples]).float()
@@ -299,7 +341,7 @@ class Learner:
                     for ids in np.array_split(np.arange(len(blocks)), args["actor_num_mini_batch"]):
                         if len(ids) and (out := terms(ids)) is not None:
                             err = max(err, float(out[0].abs().max()))
-                report[f"{ROLES[role]}_logp_reconstruction"] = err
+                report[f"{self.roles[role]}_logp_reconstruction"] = err
                 if not np.isfinite(err) or err > 3e-4:
                     raise RuntimeError(f"ACAC 在线/重建概率不一致：{role} {err:g}")
             loss = []
@@ -312,18 +354,24 @@ class Learner:
                 l = -t.minimum(q*g, q.clamp(1-c, 1+c)*g).mean()
                 old_acac.optimize(t, self.opts[role], actor, l-args["entropy_coef"]*ent.mean(), args)
                 loss.append(float(l.detach()))
-            report[f"{ROLES[role]}_loss"] = mean(loss)
+            report[f"{self.roles[role]}_loss"] = mean(loss)
         losses = []
         for ids in self.batch_ids(len(blocks), args["critic_epoch"], chunks=args["critic_num_mini_batch"]):
             group = [blocks[i] for i in ids]
-            enc = [self.seq(group, r, self.critic.history[r], "ch")[0] for r in range(3)]
+            enc = [self.seq(group, r, self.critic.history[r], "ch")[0] for r in range(self.n_roles)]
             tokens, rows = [], []
             for i, block in enumerate(group):
-                seen = [0, 0, 0]
+                seen = [0]*self.n_roles
                 for m in block:
+                    if self.event:
+                        for a in m["events"]:
+                            seen[a["role"]] += 1
+                            tokens.append(t.stack([enc[r][i,seen[r]] for r in range(self.n_roles)]))
+                            rows.append(a)
+                        continue
                     if m["events"]:
-                        tokens.append(t.stack([enc[r][i, seen[r]+int(r == PASSENGER and m["first_p"])]
-                                               for r in range(3)]))
+                        tokens.append(t.stack([enc[r][i, seen[r]+int(r == self.passenger_role and m["first_p"])]
+                                               for r in range(self.n_roles)]))
                         rows.append(m)
                     for a in m["events"]:
                         seen[a["role"]] += 1
@@ -332,7 +380,7 @@ class Learner:
             v = self.cvalue(t.stack(tokens))
             y, z = (self.t([[m[k]] for m in rows]).float() for k in ("ret","value_old"))
             l = self.vc.cal_value_loss(v, z, y, self.vn)
-            old_acac.optimize(t, self.opts[3], self.critic, args["value_loss_coef"]*l, args)
+            old_acac.optimize(t, self.opts[self.n_roles], self.critic, args["value_loss_coef"]*l, args)
             losses.append(float(l.detach()))
         return dict(report, value_loss=mean(losses) if losses else None)
 
@@ -376,6 +424,10 @@ def credit(learner, records, tail):
         for end in starts:
             seq = rows[stop:end+1]
             stop = end+1
+            if learner.event:
+                event_credit(seq,0. if seq[-1]["mark"].done else tail_v,
+                             learner.env.e.cfg.tick_min,gamma,lam)
+                continue
             use = [i for i,m in enumerate(seq) if m["events"] or not learner.acac]
             future, carry = len(seq), 0.
             for i in reversed(use):
@@ -393,6 +445,29 @@ def credit(learner, records, tail):
                 future = i
 
 
+def event_credit(minutes, tail_v, tick_min, gamma, lam):
+    """按真实动作间隔迁移事件信用；同刻动作不重复扣人时。"""
+    events = [a for m in minutes for a in m["events"]]
+    if not events:
+        return
+    pieces = [p for m in minutes for p in m["reward_pieces"]]
+    starts = [p[0] for p in pieces]
+    logg = math.log(gamma)*tick_min
+    next_t, next_value, carry = minutes[-1]["end_tick"], tail_v, 0.
+    for a in reversed(events):
+        t = a["tick"]
+        i,j = bisect_left(starts,t),bisect_left(starts,next_t)
+        reward = 0.
+        for start,end,unfinished in pieces[i:j]:
+            duration = end-start
+            weight = duration if logg == 0 else math.expm1(logg*duration)/math.expm1(logg)
+            reward -= unfinished*tick_min*weight*math.exp(logg*(start-t))
+        discount = math.exp(logg*(next_t-t))
+        carry = reward+discount*next_value-a["value_raw"]+discount*lam*carry
+        a["goal"],a["ret"] = carry,a["value_raw"]+carry
+        next_t,next_value = t,a["value_raw"]
+
+
 def segments(lanes, length):
     for lane in lanes:
         start = 0
@@ -404,7 +479,14 @@ def segments(lanes, length):
             yield lane[start:]
 
 
-def evaluate(learner, cfg, bank, mode, fleet, allocation, cap, final):
+def make_env(cli, cfg, trace, mode):
+    params = (cfg,trace,cli.cav_fleet,mode,cli.cap,cli.cav_allocation,cli.last_cav_fleet,cli.last_cav_allocation)
+    if not cli.layered:
+        return JointEnv(*params)
+    return LayeredEnv(*params,control=cli.layered_control)
+
+
+def evaluate(learner, cfg, bank, mode, final, cli):
     torch, np = learner.torch, learner.np
     saved = base.rng_snapshot(np, torch)
     results = []
@@ -416,11 +498,14 @@ def evaluate(learner, cfg, bank, mode, fleet, allocation, cap, final):
                     trace = validate_requests([replace(r, time_min=start+(r.time_min-start)/rate) for r in rows])
                     for seed in ((123,124,125) if final else (123,124)):
                         base.set_seed(seed, np, torch)
-                        e = JointEnv(cfg, trace, fleet, mode, cap, allocation)
+                        e = make_env(cli,cfg,trace,mode)
                         h = learner.hinit()
                         while not e.e.done:
                             _, h = learner.minute(e,h,False)
-                        results.append(dict(trace=title, rate=rate, seed=seed, **e.e.metrics()))
+                        row = dict(trace=title,rate=rate,seed=seed,**e.e.metrics())
+                        if cli.layered:
+                            row["dispatch_audit"] = dict(e.lane.audit)
+                        results.append(row)
     finally:
         base.rng_restore(saved, learner.device, np, torch)
     return results
@@ -429,8 +514,8 @@ def evaluate(learner, cfg, bank, mode, fleet, allocation, cap, final):
 def cell_run(cli, job, folder, cfg, rows, bank, args, gym, np, torch):
     device = torch.device(cli.device)
     base.set_seed(job["seed"],np,torch)
-    cars, mode, cap, allocation = cli.cav_fleet, job["mode"], cli.cap, cli.cav_allocation
-    envs = [JointEnv(cfg, rows, cars, mode, cap, allocation) for _ in range(cli.lanes)]
+    mode = job["mode"]
+    envs = [make_env(cli,cfg,rows,mode) for _ in range(cli.lanes)]
     learner = Learner(job["method"], envs[0], args, device, np, torch, gym)
     h = [learner.hinit() for _ in envs]
     p = folder/"RESUME.json"
@@ -465,7 +550,7 @@ def cell_run(cli, job, folder, cfg, rows, bank, args, gym, np, torch):
             if data["job"] != job or data["steps"] != n:
                 raise ValueError("评估缓存与训练格不符")
             return data["episodes"]
-        result = evaluate(learner,cfg,bank,mode,cars,allocation,cap,n == total)
+        result = evaluate(learner,cfg,bank,mode,n == total,cli)
         base.save(dest,dict(job=job,steps=n,episodes=result))
         return result
 
@@ -474,7 +559,7 @@ def cell_run(cli, job, folder, cfg, rows, bank, args, gym, np, torch):
     while step < total:
         if (cli.output/"STOP_REQUESTED").exists() or shutil.disk_usage(cli.output).free < 5*2**30:
             raise InterruptedError("收到暂停标记或剩余磁盘低于 5 GiB；保持完整 rollout 恢复点")
-        target = [args["lr"]]*3+[args["critic_lr"]] if learner.harl or learner.acac else [5e-4]
+        target = [args["lr"]]*learner.n_roles+[args["critic_lr"]] if learner.harl or learner.acac else [5e-4]
         for o, lr in zip(learner.opts,target,strict=True):
             o.param_groups[0]["lr"] = lr*(1-step/total)
         data = [[] for _ in envs]
@@ -485,9 +570,11 @@ def cell_run(cli, job, folder, cfg, rows, bank, args, gym, np, torch):
                     m,h[i] = learner.minute(e,h[i])
                     data[i].append(m)
                     for a in m["events"]:
-                        counters[ROLES[a["role"]]] += 1
-                        counters[ROLES[a["role"]]+"_choice"] += int(a["mask"].sum() > 1)
+                        counters[learner.roles[a["role"]]] += 1
+                        counters[learner.roles[a["role"]]+"_choice"] += int(a["mask"].sum() > 1)
                     if m["mark"].done:
+                        if cli.layered:
+                            counters.update(e.lane.audit)
                         counters["episodes"] += 1
                         counters["complete"] += int(not m["mark"].truncated)
                         e.reset()
@@ -559,19 +646,44 @@ def main(argv=None):
     p.add_argument("--trace", type=Path, default=ROOT/"data/train_trace.csv")
     p.add_argument("--harl-dir", type=Path)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--methods", choices=METHODS, nargs="+", default=METHODS)
+    p.add_argument("--methods", choices=METHODS, nargs="+")
+    p.add_argument("--layered", action="store_true", help="启用可切换的分层调度接口")
+    p.add_argument("--config-contract", choices=("legacy_e2", "frozen"), default="legacy_e2",
+                   help="frozen 直接读取指定方向的已冻结物理，不覆盖充电或其他开关")
+    add_control_args(p)
     p.add_argument("--modes", choices=MODES, nargs="+", default=MODES)
     p.add_argument("--seeds", type=int, nargs="+", default=SEEDS)
     p.add_argument("--cav-fleet", type=int, default=36)
     p.add_argument("--cav-initial", action="append", default=[], metavar="STATION=COUNT")
+    p.add_argument("--last-cav-fleet", type=int, default=36, help="末程车数；0 保留旧固定时长接驳")
+    p.add_argument("--last-cav-initial", action="append", default=[], metavar="STATION=COUNT")
     p.add_argument("--steps", type=int, default=1_996_800)
     p.add_argument("--lanes", type=int, default=5)
     p.add_argument("--horizon", type=int, default=2048)
     p.add_argument("--device", choices=("cpu","cuda"), default="cuda")
     p.add_argument("--allow-trusted-checkpoints", action="store_true")
     cli = p.parse_args(argv)
+    cli.methods = cli.methods or (CORE_METHODS if cli.layered else LEGACY_METHODS)
+    try:
+        cli.layered_control = control_from_args(cli)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not cli.layered and ("ACAC_EVENT" in cli.methods or cli.config_contract == "frozen" or
+                            cli.layered_control != LayeredControl()):
+        p.error("这些环境或控制开关需要加 --layered")
+    if cli.layered:
+        c = cli.layered_control
+        if not any(getattr(c,k)=="learned" for k in ("passenger","aircraft","cav","service")):
+            p.error("没有学习角色；纯规则/解析评估使用 layered_cav_uam.py")
+        if "UAGMC" in cli.methods and (c.passenger != "learned" or
+                                       any(getattr(c,k)=="learned" for k in ("aircraft","cav","service"))):
+            p.error("UAGMC 仍只训练乘客选站；其他角色请指定规则或解析")
+        if c.service != "off" and cli.last_cav_fleet <= 0:
+            p.error("直达跨区模式要求配置正数的末程车队")
     if min(cli.steps,cli.lanes,cli.horizon,cli.cav_fleet)<=0 or cli.steps%(cli.lanes*cli.horizon):
         p.error("步数、通道、长度、车队必须为正，预算须整除完整 rollout")
+    if cli.last_cav_fleet < 0:
+        p.error("末程车数不能为负")
     if any(m != "UAGMC" for m in cli.methods) and cli.harl_dir is None:
         p.error("HAPPO/MAPPO/ACAC 需提供现有的 HARL 作者源码副本")
     cli.output = cli.output.resolve()
@@ -580,6 +692,13 @@ def main(argv=None):
                                                                 cli.trace.resolve())):
         p.error("输出不能写入冻结输入目录")
     cli.cav_allocation = dict((s,int(n)) for s,n in (e.split("=",1) for e in cli.cav_initial)) or None
+    try:
+        pairs = [x.split("=", 1) for x in cli.last_cav_initial]
+        cli.last_cav_allocation = {s: int(n) for s, n in pairs} or None
+        if cli.last_cav_allocation and len(cli.last_cav_allocation) != len(pairs):
+            raise ValueError("末程初始机场重复")
+    except ValueError as exc:
+        p.error(f"末程初始分配须使用唯一的 STATION=COUNT：{exc}")
     import gymnasium as gym
     import numpy as np
     import torch
@@ -592,18 +711,25 @@ def main(argv=None):
     args,vendor = {"gamma":.99,"gae_lambda":.95},{}
     if cli.harl_dir:
         args,_,vendor = base.harl_vendor(cli.harl_dir.resolve(),np,torch)
-    cfg = base.config(cli.config,"E2")
-    rows = tuple(base.trace(cfg,cli.trace))
-    bank = [(f"eval_{s}", tuple(base.derived_trace(rows,cfg,s))) for s in (8301,8302,8303,8304)]
-    cli.cap = max(cli.cav_fleet, len(rows), *(len(r) for _,r in bank))
+    cfg = (load_frozen_config(base.read(cli.config)) if cli.config_contract == "frozen"
+           else base.config(cli.config,"E2"))
+    rows, bank = load_requests(cfg,cli.trace)
+    if bank is None:
+        bank = [(f"eval_{s}",tuple(base.derived_trace(rows,cfg,s))) for s in (8301,8302,8303,8304)]
+    cli.cap = max(cli.cav_fleet, cli.last_cav_fleet, len(rows), *(len(r) for _,r in bank))
     digest = old_acac.demand_sha
-    manifest = old_acac.canonical(dict(schema="cav_uam_joint_v1", methods=list(dict.fromkeys(cli.methods)),
+    manifest = old_acac.canonical(dict(schema="cav_uam_layered_v1" if cli.layered else "cav_uam_joint_v2",
+        control=asdict(cli.layered_control) if cli.layered else None,config_contract=cli.config_contract,
+        event_credit="动作间隔物理人时、同刻零时长，不跨回合" if "ACAC_EVENT" in cli.methods else None,
+        methods=list(dict.fromkeys(cli.methods)),
         modes=list(dict.fromkeys(cli.modes)),seeds=list(dict.fromkeys(cli.seeds)),steps=cli.steps,
         lanes=cli.lanes,horizon=cli.horizon,cav_fleet=cli.cav_fleet,cav_initial=cli.cav_allocation,
+        last_cav_fleet=cli.last_cav_fleet,last_cav_initial=cli.last_cav_allocation,
         cap=cli.cap,config=asdict(cfg),train_sha=digest(rows),eval_sha={n:digest(r) for n,r in bank},
         runtime=dict(torch=str(torch.__version__),gymnasium=gym.__version__,numpy=np.__version__),
         code={str(f.relative_to(ROOT)):base.digest(f) for f in
-              (Path(__file__).resolve(),ROOT/"cav_uam_env.py",*sorted((ROOT/"legacy").glob("*.py")))},
+              (Path(__file__).resolve(),ROOT/"cav_uam_env.py",ROOT/"layered_cav_uam.py",ROOT/"candidate_policy.py",
+               *sorted((ROOT/"legacy").glob("*.py")))},
         harl=vendor, harl_args=args, device=cli.device))
     with base.lock_run(cli.output):
         file = cli.output/"PROTOCOL.json"

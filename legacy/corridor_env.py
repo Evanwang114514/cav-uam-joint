@@ -450,19 +450,22 @@ class CorridorEnv:
         for pid in a.riders:
             self._phase(self.passengers[pid], state)
 
+    def _on_passenger_landed(self, p, station):
+        # 默认保持原有末段接驳；派生环境可接入自己的车辆队列。
+        if self.cfg.egress:
+            self._phase(p, "egress")
+            d = self._drive(self.cfg.stations[station].xy, p.req.destination, self.cfg.egress_kmh)
+            self._push(self.now + d, self._finish, p)
+        else:
+            self._finish(p)
+
     def _land(self, a):
         s = a.target
         self.pa[s] -= 1
         self.local[s] += 1
         a.station, a.target = s, None
         for pid in a.riders:
-            p = self.passengers[pid]
-            if self.cfg.egress:
-                self._phase(p, "egress")
-                d = self._drive(self.cfg.stations[s].xy, p.req.destination, self.cfg.egress_kmh)
-                self._push(self.now + d, self._finish, p)
-            else:
-                self._finish(p)
+            self._on_passenger_landed(self.passengers[pid], s)
         a.riders = ()
         if self.cfg.turnaround and self.cfg.stations[s].turnaround_min > 0:
             a.state = "turn_queue"
