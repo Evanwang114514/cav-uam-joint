@@ -6,7 +6,7 @@
 
 ↓
 
-引入 CAV，构建主城区（3 个 Vertiport）与城市副中心（2 个 Vertiport）的空地联运环境
+引入 CAV，构建主城区（3 个 Vertiport）与城市副中心（2 个 Vertiport）的空地联运环境，并构建了周期性正反向流动的客流
 
 ↓
 
