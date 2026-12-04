@@ -18,11 +18,11 @@ CAV 同时承担 UAM 首末程接驳与跨区域地面直达任务，形成两�
 
 ↓
 
-提出基于乘客直达任务的动态运力分配机制，使乘客运输与 CAV 跨区域重定位相结合
+提出基于乘客直达任务的动态CAV调度分配机制，使乘客运输与CAV跨区域重定位相结合
 
 ↓
 
-引入上层服务模式选择与下层 Passenger、Aircraft、CAV 三个异构 Agent，构建分层多智能体强化学习架构
+引入上层服务模式选择解决直达还是接入uam系统同时与下层 Passenger、Aircraft、CAV 三个异构 Agent，构建分层多智能体强化学习架构
 
 ↓
 
@@ -30,7 +30,7 @@ CAV 同时承担 UAM 首末程接驳与跨区域地面直达任务，形成两�
 
 ---
 
-## 第二部分：研究背景与问题（四段论前三段）
+## 第二部分：问题建模+场景问题+解决方案
 
 ### 1. 针对当前研究场景的建模
 
@@ -209,8 +209,6 @@ CAV 同时承担 UAM 首末程接驳与跨区域地面直达任务，形成两�
 我们的最终算法定位为：
 
 **Hierarchical Multi-Agent Reinforcement Learning for Air-Ground Mobility Coordination（面向空地联运协调的分层多智能体强化学习）。**
-
-这里需要明确：分层强化学习不是简单地在三个 Agent 上面再增加一个 Agent，而是将整体交通决策拆分为不同抽象层次，让高层负责服务模式选择，低层负责具体交通资源执行。
 
 ![Hierarchical multi-agent coordination framework](assets/hierarchical-dispatch.png)
 
